@@ -5,7 +5,6 @@ import java.security.SecureRandom
 import java.util.{Base64, UUID}
 
 import org.mozilla.universalchardet.UniversalDetector
-import SyntaxSugars._
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 import org.apache.commons.io.input.BOMInputStream
@@ -45,11 +44,11 @@ object StringUtil {
     s"""$$pbkdf2-sha256$$${iter}$$${base64Encode(salt)}$$${base64Encode(s.getEncoded)}"""
   }
 
-  def sha1(value: String): String =
-    defining(java.security.MessageDigest.getInstance("SHA-1")) { md =>
-      md.update(value.getBytes)
-      md.digest.map(b => "%02x".format(b)).mkString
-    }
+  def sha1(value: String): String = {
+    val md = java.security.MessageDigest.getInstance("SHA-1")
+    md.update(value.getBytes)
+    md.digest.map(b => "%02x".format(b)).mkString
+  }
 
   def md5(value: String): String = {
     val md = java.security.MessageDigest.getInstance("MD5")
@@ -71,9 +70,49 @@ object StringUtil {
     new String(cipher.doFinal(Base64.getDecoder.decode(value)), "UTF-8")
   }
 
+  /** Key for [[signToken]], created at startup: tokens are valid until the server stops. */
+  private lazy val TokenKey = {
+    val key = new Array[Byte](32)
+    new SecureRandom().nextBytes(key)
+    new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256")
+  }
+
+  private def tokenSignature(value: Array[Byte]): Array[Byte] = {
+    val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+    mac.init(TokenKey)
+    mac.doFinal(value)
+  }
+
+  /** Returns a token that contains the value with its HMAC-SHA256 signature. */
+  def signToken(value: String): String = {
+    val bytes = value.getBytes("UTF-8")
+    val encoder = Base64.getUrlEncoder.withoutPadding
+    encoder.encodeToString(bytes) + "." + encoder.encodeToString(tokenSignature(bytes))
+  }
+
+  /** Returns the value of a token from [[signToken]], or None if the token or its signature is not valid. */
+  def verifyToken(token: String): Option[String] =
+    token.split('.') match {
+      case Array(value, signature) =>
+        val decoder = Base64.getUrlDecoder
+        scala.util
+          .Try((decoder.decode(value), decoder.decode(signature)))
+          .toOption
+          .collect {
+            case (bytes, sig) if java.security.MessageDigest.isEqual(sig, tokenSignature(bytes)) =>
+              new String(bytes, "UTF-8")
+          }
+      case _ => None
+    }
+
   def urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
   def urlDecode(value: String): String = URLDecoder.decode(value, "UTF-8")
+
+  /**
+   * URL encode except '/'.
+   */
+  def encodeRefName(value: String): String = urlEncode(value).replace("%2F", "/")
 
   def splitWords(value: String): Array[String] = value.split("[ \\t　]+")
 
@@ -87,17 +126,33 @@ object StringUtil {
    * And if given bytes contains UTF-8 BOM, it's removed from returned string.
    */
   def convertFromByteArray(content: Array[Byte]): String =
-    IOUtils.toString(new BOMInputStream(new java.io.ByteArrayInputStream(content)), detectEncoding(content))
+    IOUtils.toString(
+      BOMInputStream.builder().setInputStream(new java.io.ByteArrayInputStream(content)).setInclude(true).get(),
+      detectEncoding(content)
+    )
 
-  def detectEncoding(content: Array[Byte]): String =
-    defining(new UniversalDetector(null)) { detector =>
-      detector.handleData(content, 0, content.length)
-      detector.dataEnd()
-      detector.getDetectedCharset match {
-        case null => "UTF-8"
-        case e    => e
-      }
+  def detectEncoding(content: Array[Byte]): String = {
+    val detector = new UniversalDetector(null)
+    detector.handleData(content, 0, content.length)
+    detector.dataEnd()
+    detector.getDetectedCharset match {
+      case null | "US-ASCII" => "UTF-8"
+      case e                 => e
     }
+  }
+
+  /**
+   * Detects if the given byte array starts with UTF-8 BOM (Byte Order Mark).
+   * UTF-8 BOM is the byte sequence: 0xEF 0xBB 0xBF
+   */
+  def hasUtf8Bom(content: Array[Byte]): Boolean =
+    content.length >= 3 &&
+      (content(0) & 0xff) == 0xef &&
+      (content(1) & 0xff) == 0xbb &&
+      (content(2) & 0xff) == 0xbf
+
+  /** UTF-8 BOM byte sequence */
+  val Utf8Bom: Array[Byte] = Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte)
 
   /**
    * Converts line separator in the given content.
@@ -185,8 +240,7 @@ object StringUtil {
     def removeUserName(baseUrl: String): String = baseUrl.replaceFirst("(https?://).+@", "$1")
 
     gitRepositoryUrl match {
-      case GitBucketUrlPattern(base, user, repository)
-          if baseUrl.map(removeUserName(base).startsWith).getOrElse(false) =>
+      case GitBucketUrlPattern(base, user, repository) if baseUrl.exists(removeUserName(base).startsWith) =>
         s"${removeUserName(base)}/$user/$repository"
       case GitHubUrlPattern(_, user, repository)    => s"https://github.com/$user/$repository"
       case BitBucketUrlPattern(_, user, repository) => s"https://bitbucket.org/$user/$repository"

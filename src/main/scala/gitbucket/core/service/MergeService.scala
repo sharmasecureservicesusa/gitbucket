@@ -7,7 +7,7 @@ import gitbucket.core.plugin.{PluginRegistry, ReceiveHook}
 import gitbucket.core.service.RepositoryService.RepositoryInfo
 import gitbucket.core.util.Directory._
 import gitbucket.core.util.{JGitUtil, LockUtil}
-import gitbucket.core.model.Profile.profile.blockingApi._
+import gitbucket.core.model.Profile.profile.blockingApi.*
 import gitbucket.core.model.activity.{CloseIssueInfo, MergeInfo, PushInfo}
 import gitbucket.core.service.SystemSettingsService.SystemSettings
 import gitbucket.core.service.WebHookService.WebHookPushPayload
@@ -19,19 +19,14 @@ import org.eclipse.jgit.errors.NoMergeBaseException
 import org.eclipse.jgit.lib.{CommitBuilder, ObjectId, PersonIdent, Repository}
 import org.eclipse.jgit.revwalk.{RevCommit, RevWalk}
 
-import scala.jdk.CollectionConverters._
+import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 trait MergeService {
-  self: AccountService
-    with ActivityService
-    with IssuesService
-    with RepositoryService
-    with PullRequestService
-    with WebHookPullRequestService
-    with WebHookService =>
+  self: AccountService & ActivityService & IssuesService & RepositoryService & PullRequestService &
+    WebHookPullRequestService & WebHookService & ProtectedBranchService =>
 
-  import MergeService._
+  import MergeService.*
 
   /**
    * Checks whether conflict will be caused in merging within pull request.
@@ -66,15 +61,16 @@ trait MergeService {
     repository: RepositoryInfo,
     branch: String,
     issueId: Int,
+    commits: Seq[RevCommit],
     message: String,
     loginAccount: Account,
     settings: SystemSettings
-  )(implicit s: Session, c: JsonFormat.Context): ObjectId = {
+  )(implicit s: Session, c: JsonFormat.Context): MergeResult = {
     val beforeCommitId = git.getRepository.resolve(s"refs/heads/${branch}")
-    val afterCommitId = new MergeCacheInfo(git, repository.owner, repository.name, branch, issueId, getReceiveHooks())
-      .merge(message, new PersonIdent(loginAccount.fullName, loginAccount.mailAddress), loginAccount.userName)
-    callWebHook(git, repository, branch, beforeCommitId, afterCommitId, loginAccount, settings)
-    afterCommitId
+    val mergeResult = new MergeCacheInfo(git, repository.owner, repository.name, branch, issueId, getReceiveHooks())
+      .merge(message, new PersonIdent(loginAccount.fullName, loginAccount.mailAddress), loginAccount.userName, commits)
+    callWebHook(git, repository, branch, beforeCommitId, mergeResult.newCommitId, loginAccount, settings)
+    mergeResult
   }
 
   /** rebase to the head of the pull request branch */
@@ -86,13 +82,13 @@ trait MergeService {
     commits: Seq[RevCommit],
     loginAccount: Account,
     settings: SystemSettings
-  )(implicit s: Session, c: JsonFormat.Context): ObjectId = {
+  )(implicit s: Session, c: JsonFormat.Context): MergeResult = {
     val beforeCommitId = git.getRepository.resolve(s"refs/heads/${branch}")
-    val afterCommitId =
+    val mergeResult =
       new MergeCacheInfo(git, repository.owner, repository.name, branch, issueId, getReceiveHooks())
         .rebase(new PersonIdent(loginAccount.fullName, loginAccount.mailAddress), loginAccount.userName, commits)
-    callWebHook(git, repository, branch, beforeCommitId, afterCommitId, loginAccount, settings)
-    afterCommitId
+    callWebHook(git, repository, branch, beforeCommitId, mergeResult.newCommitId, loginAccount, settings)
+    mergeResult
   }
 
   /** squash commits in the pull request and append it */
@@ -104,13 +100,13 @@ trait MergeService {
     message: String,
     loginAccount: Account,
     settings: SystemSettings
-  )(implicit s: Session, c: JsonFormat.Context): ObjectId = {
+  )(implicit s: Session, c: JsonFormat.Context): MergeResult = {
     val beforeCommitId = git.getRepository.resolve(s"refs/heads/${branch}")
-    val afterCommitId =
+    val mergeResult =
       new MergeCacheInfo(git, repository.owner, repository.name, branch, issueId, getReceiveHooks())
         .squash(message, new PersonIdent(loginAccount.fullName, loginAccount.mailAddress), loginAccount.userName)
-    callWebHook(git, repository, branch, beforeCommitId, afterCommitId, loginAccount, settings)
-    afterCommitId
+    callWebHook(git, repository, branch, beforeCommitId, mergeResult.newCommitId, loginAccount, settings)
+    mergeResult
   }
 
   private def callWebHook(
@@ -121,8 +117,8 @@ trait MergeService {
     afterCommitId: ObjectId,
     loginAccount: Account,
     settings: SystemSettings
-  )(
-    implicit s: Session,
+  )(implicit
+    s: Session,
     c: JsonFormat.Context
   ): Unit = {
     callWebHookOf(repository.owner, repository.name, WebHook.Push, settings) {
@@ -220,7 +216,14 @@ trait MergeService {
     requestRepositoryName: String,
     requestBranch: String
   ): Option[String] =
-    tryMergeRemote(userName, repositoryName, branch, requestUserName, requestRepositoryName, requestBranch).left.toOption
+    tryMergeRemote(
+      userName,
+      repositoryName,
+      branch,
+      requestUserName,
+      requestRepositoryName,
+      requestBranch
+    ).left.toOption
 
   def pullRemote(
     localRepository: RepositoryInfo,
@@ -236,89 +239,106 @@ trait MergeService {
     val localRepositoryName = localRepository.name
     val remoteUserName = remoteRepository.owner
     val remoteRepositoryName = remoteRepository.name
-    tryMergeRemote(localUserName, localRepositoryName, localBranch, remoteUserName, remoteRepositoryName, remoteBranch).map {
-      case (newTreeId, oldBaseId, oldHeadId) =>
-        Using.resource(Git.open(getRepositoryDir(localUserName, localRepositoryName))) { git =>
-          val existIds = JGitUtil.getAllCommitIds(git).toSet
+    tryMergeRemote(
+      localUserName,
+      localRepositoryName,
+      localBranch,
+      remoteUserName,
+      remoteRepositoryName,
+      remoteBranch
+    ).map { case (newTreeId, oldBaseId, oldHeadId) =>
+      Using.resource(Git.open(getRepositoryDir(localUserName, localRepositoryName))) { git =>
+        val existIds = JGitUtil.getAllCommitIds(git).toSet
 
-          val committer = new PersonIdent(loginAccount.fullName, loginAccount.mailAddress)
-          val newCommit =
-            Util.createMergeCommit(git.getRepository, newTreeId, committer, message, Seq(oldBaseId, oldHeadId))
-          Util.updateRefs(git.getRepository, s"refs/heads/${localBranch}", newCommit, false, committer, Some("merge"))
+        val committer = new PersonIdent(loginAccount.fullName, loginAccount.mailAddress)
+        val newCommit =
+          Util.createMergeCommit(git.getRepository, newTreeId, committer, message, Seq(oldBaseId, oldHeadId))
+        Util.updateRefs(git.getRepository, s"refs/heads/${localBranch}", newCommit, false, committer, Some("merge"))
 
-          val commits = git.log
-            .addRange(oldBaseId, newCommit)
-            .call
-            .iterator
-            .asScala
-            .map(c => new JGitUtil.CommitInfo(c))
-            .toList
+        val commits = git.log
+          .addRange(oldBaseId, newCommit)
+          .call
+          .iterator
+          .asScala
+          .map(c => new JGitUtil.CommitInfo(c))
+          .toList
 
+        commits.foreach { commit =>
+          if (!existIds.contains(commit.id)) {
+            createIssueComment(localUserName, localRepositoryName, commit)
+          }
+        }
+
+        // record activity
+        val pushInfo = PushInfo(
+          localUserName,
+          localRepositoryName,
+          loginAccount.userName,
+          localBranch,
+          commits
+        )
+        recordActivity(pushInfo)
+
+        // close issue by commit message
+        if (localBranch == localRepository.repository.defaultBranch) {
           commits.foreach { commit =>
-            if (!existIds.contains(commit.id)) {
-              createIssueComment(localUserName, localRepositoryName, commit)
-            }
-          }
-
-          // record activity
-          val pushInfo = PushInfo(
-            localUserName,
-            localRepositoryName,
-            loginAccount.userName,
-            localBranch,
-            commits
-          )
-          recordActivity(pushInfo)
-
-          // close issue by commit message
-          if (localBranch == localRepository.repository.defaultBranch) {
-            commits.foreach { commit =>
-              closeIssuesFromMessage(commit.fullMessage, loginAccount.userName, localUserName, localRepositoryName)
-                .foreach { issueId =>
-                  getIssue(localRepository.owner, localRepository.name, issueId.toString).foreach { issue =>
-                    callIssuesWebHook("closed", localRepository, issue, loginAccount, settings)
-                    val closeIssueInfo = CloseIssueInfo(
-                      localRepository.owner,
-                      localRepository.name,
-                      localUserName,
-                      issue.issueId,
-                      issue.title
+            closeIssuesFromMessage(commit.fullMessage, loginAccount.userName, localUserName, localRepositoryName)
+              .foreach { issueId =>
+                getIssue(localRepository.owner, localRepository.name, issueId.toString).foreach { issue =>
+                  callIssuesWebHook("closed", localRepository, issue, loginAccount, settings)
+                  val closeIssueInfo = CloseIssueInfo(
+                    localRepository.owner,
+                    localRepository.name,
+                    localUserName,
+                    issue.issueId,
+                    issue.title
+                  )
+                  recordActivity(closeIssueInfo)
+                  PluginRegistry().getIssueHooks
+                    .foreach(
+                      _.closedByCommitComment(issue, localRepository, commit.fullMessage, loginAccount)
                     )
-                    recordActivity(closeIssueInfo)
-                    PluginRegistry().getIssueHooks
-                      .foreach(
-                        _.closedByCommitComment(issue, localRepository, commit.fullMessage, loginAccount)
-                      )
-                  }
                 }
-            }
-          }
-
-          pullRequest.foreach { pullRequest =>
-            callWebHookOf(localRepository.owner, localRepository.name, WebHook.Push, settings) {
-              for {
-                ownerAccount <- getAccountByUserName(localRepository.owner)
-              } yield {
-                WebHookService.WebHookPushPayload(
-                  git,
-                  loginAccount,
-                  pullRequest.requestBranch,
-                  localRepository,
-                  commits,
-                  ownerAccount,
-                  oldId = oldBaseId,
-                  newId = newCommit
-                )
               }
+          }
+        }
+
+        pullRequest.foreach { pullRequest =>
+          callWebHookOf(localRepository.owner, localRepository.name, WebHook.Push, settings) {
+            for {
+              ownerAccount <- getAccountByUserName(localRepository.owner)
+            } yield {
+              WebHookService.WebHookPushPayload(
+                git,
+                loginAccount,
+                pullRequest.requestBranch,
+                localRepository,
+                commits,
+                ownerAccount,
+                oldId = oldBaseId,
+                newId = newCommit
+              )
             }
           }
         }
-        oldBaseId
+      }
+      oldBaseId
     }.toOption
   }
 
   protected def getReceiveHooks(): Seq[ReceiveHook] = {
     PluginRegistry().getReceiveHooks
+  }
+
+  /** The protection of the base branch applies to merges as to pushes: push restriction and status checks. */
+  private def isMergeAllowed(repository: RepositoryInfo, pullRequest: PullRequest, loginAccount: Account)(implicit
+    s: Session
+  ): Boolean = {
+    val protection =
+      getProtectedBranchInfo(repository.owner, repository.name, pullRequest.branch)
+    protection.isPushAllowed(loginAccount.userName) &&
+    !(protection.needStatusCheck(loginAccount.userName) &&
+      protection.unSuccessedContexts(pullRequest.commitIdTo).nonEmpty)
   }
 
   def mergePullRequest(
@@ -329,12 +349,14 @@ trait MergeService {
     strategy: String,
     isDraft: Boolean,
     settings: SystemSettings
-  )(implicit s: Session, c: JsonFormat.Context, context: Context): Either[String, ObjectId] = {
+  )(implicit s: Session, c: JsonFormat.Context, context: Context): Either[String, MergeResult] = {
     if (!isDraft) {
       if (repository.repository.options.mergeOptions.split(",").contains(strategy)) {
         LockUtil.lock(s"${repository.owner}/${repository.name}") {
           getPullRequest(repository.owner, repository.name, issueId)
             .map {
+              case (_, pullRequest) if !isMergeAllowed(repository, pullRequest, loginAccount) =>
+                Left(s"Branch ${pullRequest.branch} is protected: push restriction or required status checks.")
               case (issue, pullRequest) =>
                 Using.resource(Git.open(getRepositoryDir(repository.owner, repository.name))) { git =>
                   val (commits, _) = getRequestCompareInfo(
@@ -343,7 +365,8 @@ trait MergeService {
                     pullRequest.commitIdFrom,
                     pullRequest.requestUserName,
                     pullRequest.requestRepositoryName,
-                    pullRequest.commitIdTo
+                    pullRequest.commitIdTo,
+                    settings
                   )
 
                   // merge git repository
@@ -371,7 +394,7 @@ trait MergeService {
                           "merge"
                         )
                       createComment(repository.owner, repository.name, loginAccount.userName, issueId, "Close", "close")
-                      updateClosed(repository.owner, repository.name, issueId, true)
+                      updateClosed(repository.owner, repository.name, issueId, closed = true)
 
                       // record activity
                       val mergeInfo =
@@ -484,7 +507,7 @@ trait MergeService {
     commits: Seq[Seq[CommitInfo]],
     receiveHooks: Seq[ReceiveHook],
     settings: SystemSettings
-  )(implicit s: Session, c: JsonFormat.Context): Option[ObjectId] = {
+  )(implicit s: Session, c: JsonFormat.Context): Option[MergeResult] = {
     val revCommits = Using
       .resource(new RevWalk(git.getRepository)) { revWalk =>
         commits.flatten.map { commit =>
@@ -501,6 +524,7 @@ trait MergeService {
             repository,
             pullRequest.branch,
             issue.issueId,
+            revCommits,
             s"Merge pull request #${issue.issueId} from ${pullRequest.requestUserName}/${pullRequest.requestBranch}\n\n" + message,
             loginAccount,
             settings
@@ -549,7 +573,7 @@ object MergeService {
     ): ObjectId = {
       val mergeCommit = new CommitBuilder()
       mergeCommit.setTreeId(treeId)
-      mergeCommit.setParentIds(parents: _*)
+      mergeCommit.setParentIds(parents*)
       mergeCommit.setAuthor(committer)
       mergeCommit.setCommitter(committer)
       mergeCommit.setMessage(message)
@@ -591,13 +615,13 @@ object MergeService {
     private val mergedBranchName = s"refs/pull/${issueId}/merge"
     private val conflictedBranchName = s"refs/pull/${issueId}/conflict"
 
-    lazy val mergeBaseTip = git.getRepository.resolve(s"refs/heads/${branch}")
-    lazy val mergeTip = git.getRepository.resolve(s"refs/pull/${issueId}/head")
+    lazy val mergeBaseTip: ObjectId = git.getRepository.resolve(s"refs/heads/${branch}")
+    lazy val mergeTip: ObjectId = git.getRepository.resolve(s"refs/pull/${issueId}/head")
 
     def checkConflictCache(): Option[Option[String]] = {
       Option(git.getRepository.resolve(mergedBranchName))
         .flatMap { merged =>
-          if (parseCommit(merged).getParents().toSet == Set(mergeBaseTip, mergeTip)) {
+          if (parseCommit(merged).getParents.toSet == Set(mergeBaseTip, mergeTip)) {
             // merged branch exists
             Some(None)
           } else {
@@ -606,7 +630,7 @@ object MergeService {
         }
         .orElse(Option(git.getRepository.resolve(conflictedBranchName)).flatMap { conflicted =>
           val commit = parseCommit(conflicted)
-          if (commit.getParents().toSet == Set(mergeBaseTip, mergeTip)) {
+          if (commit.getParents.toSet == Set(mergeBaseTip, mergeTip)) {
             // conflict branch exists
             Some(Some(commit.getFullMessage))
           } else {
@@ -621,11 +645,12 @@ object MergeService {
 
     def checkConflictForce(): Option[String] = {
       val merger = MergeStrategy.RECURSIVE.newMerger(git.getRepository, true)
-      val conflicted = try {
-        !merger.merge(mergeBaseTip, mergeTip)
-      } catch {
-        case e: NoMergeBaseException => true
-      }
+      val conflicted =
+        try {
+          !merger.merge(mergeBaseTip, mergeTip)
+        } catch {
+          case e: NoMergeBaseException => true
+        }
       val mergeTipCommit = Using.resource(new RevWalk(git.getRepository))(_.parseCommit(mergeTip))
       val committer = mergeTipCommit.getCommitterIdent
 
@@ -641,14 +666,16 @@ object MergeService {
         None
       } else {
         val message = createConflictMessage(mergeTip, mergeBaseTip, merger)
-        _updateBranch(mergeTipCommit.getTree().getId(), message, conflictedBranchName)
+        _updateBranch(mergeTipCommit.getTree.getId, message, conflictedBranchName)
         git.branchDelete().setForce(true).setBranchNames(mergedBranchName).call()
         Some(message)
       }
     }
 
     // update branch from cache
-    def merge(message: String, committer: PersonIdent, pusher: String)(implicit s: Session): ObjectId = {
+    def merge(message: String, committer: PersonIdent, pusher: String, commits: Seq[RevCommit])(implicit
+      s: Session
+    ): MergeResult = {
       if (checkConflict().isDefined) {
         throw new RuntimeException("This pull request can't merge automatically.")
       }
@@ -656,7 +683,7 @@ object MergeService {
         throw new RuntimeException(s"Not found branch ${mergedBranchName}")
       })
       // creates merge commit
-      val mergeCommitId = createMergeCommit(mergeResultCommit.getTree().getId(), committer, message)
+      val mergeCommitId = createMergeCommit(mergeResultCommit.getTree.getId, committer, message)
 
       val refName = s"refs/heads/${branch}"
       val currentObjectId = git.getRepository.resolve(refName)
@@ -680,10 +707,10 @@ object MergeService {
         hook.postReceive(userName, repositoryName, receivePack, receiveCommand, committer.getName, true)
       }
 
-      objectId
+      MergeResult(objectId, commits.map(_.name()))
     }
 
-    def rebase(committer: PersonIdent, pusher: String, commits: Seq[RevCommit])(implicit s: Session): ObjectId = {
+    def rebase(committer: PersonIdent, pusher: String, commits: Seq[RevCommit])(implicit s: Session): MergeResult = {
       if (checkConflict().isDefined) {
         throw new RuntimeException("This pull request can't merge automatically.")
       }
@@ -703,11 +730,13 @@ object MergeService {
 
       val mergeBaseTipCommit = Using.resource(new RevWalk(git.getRepository))(_.parseCommit(mergeBaseTip))
       var previousId = mergeBaseTipCommit.getId
+      val mergedCommitIds = Seq.newBuilder[String]
 
       Using.resource(git.getRepository.newObjectInserter) { inserter =>
         commits.foreach { commit =>
           val nextCommit = _cloneCommit(commit, previousId, mergeBaseTipCommit.getId)
           previousId = inserter.insert(nextCommit)
+          mergedCommitIds += previousId.name()
         }
         inserter.flush()
       }
@@ -735,10 +764,10 @@ object MergeService {
         hook.postReceive(userName, repositoryName, receivePack, receiveCommand, committer.getName, true)
       }
 
-      objectId
+      MergeResult(objectId, mergedCommitIds.result())
     }
 
-    def squash(message: String, committer: PersonIdent, pusher: String)(implicit s: Session): ObjectId = {
+    def squash(message: String, committer: PersonIdent, pusher: String)(implicit s: Session): MergeResult = {
       if (checkConflict().isDefined) {
         throw new RuntimeException("This pull request can't merge automatically.")
       }
@@ -794,7 +823,7 @@ object MergeService {
         hook.postReceive(userName, repositoryName, receivePack, receiveCommand, committer.getName, true)
       }
 
-      objectId
+      MergeResult(objectId, Seq(newCommitId.name()))
     }
 
     // return treeId
@@ -813,4 +842,5 @@ object MergeService {
       mergeResults.asScala.map { case (key, _) => "- `" + key + "`\n" }.mkString
   }
 
+  case class MergeResult(newCommitId: ObjectId, mergedCommitId: Seq[String])
 }

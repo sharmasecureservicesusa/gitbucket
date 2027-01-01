@@ -1,19 +1,49 @@
 package gitbucket.core.api
 
+import gitbucket.core.service.SystemSettingsService.SshAddress
+import org.json4s.{Extraction, Formats, JString, JValue, jvalue2extractable, jvalue2monadic}
 import org.json4s.jackson.JsonMethods
+import org.scalatest.Assertion
 import org.scalatest.funsuite.AnyFunSuite
 
 class JsonFormatSpec extends AnyFunSuite {
-  import ApiSpecModels._
-  implicit val format = JsonFormat.jsonFormats
+  import ApiSpecModels.*
+  implicit val format: Formats = JsonFormat.jsonFormats
 
   private def expected(json: String) = json.replaceAll("\n", "")
+  def normalizeJson(json: String): JValue = {
+    org.json4s.jackson.parseJson(json)
+  }
+  def assertEqualJson(actual: String, expected: String): Assertion = {
+    assert(normalizeJson(actual) == normalizeJson(expected))
+  }
 
   test("apiUser") {
     assert(JsonFormat(apiUser) == expected(jsonUser))
   }
   test("apiRepository") {
     assert(JsonFormat(apiRepository) == expected(jsonRepository))
+  }
+  test("apiRepository's ssh_url is the web UI's clone URL: scp-style on port 22, ssh:// with the port otherwise") {
+    for (
+      (port, url) <- Seq(
+        22 -> "git@gitbucket.example.com:octocat/Hello-World.git",
+        29418 -> "ssh://git@gitbucket.example.com:29418/octocat/Hello-World.git"
+      )
+    ) {
+      val address = SshAddress("gitbucket.example.com", port, "git")
+      val context = JsonFormat.Context("https://gitbucket.example.com", Some(address.getUrl))
+      val sshUrl = normalizeJson(JsonFormat(apiRepository)(context)) \ "ssh_url"
+      assert(sshUrl == JString(url))
+      assert(url == address.getUrl(repo1Name.owner, repo1Name.name))
+      val formats = JsonFormat.jsonFormats + JsonFormat.sshPathSerializer(context)
+      assert(Extraction.extract[SshPath](JString(url))(formats, implicitly) == SshPath("/octocat/Hello-World.git"))
+    }
+  }
+  test("apiRepository of a repository without wiki or issues") {
+    val options = repository.options.copy(issuesOption = "DISABLE", wikiOption = "DISABLE")
+    val api = ApiRepository(repository.copy(options = options), apiUser)
+    assert((api.has_issues, api.has_wiki) == (false, false))
   }
   test("apiCommit") {
     assert(JsonFormat(apiCommit) == expected(jsonCommit(sha1)))
@@ -49,7 +79,9 @@ class JsonFormatSpec extends AnyFunSuite {
     assert(JsonFormat(apiBranchProtectionOutput) == expected(jsonBranchProtectionOutput))
   }
   test("deserialize apiBranchProtection") {
-    assert(JsonMethods.parse(jsonBranchProtectionInput).extract[ApiBranchProtection] == apiBranchProtectionInput)
+    assert(
+      JsonMethods.parse(jsonBranchProtectionInput).extract[ApiBranchProtectionResponse] == apiBranchProtectionInput
+    )
   }
   test("apiBranch") {
     assert(JsonFormat(apiBranch) == expected(jsonBranch))
@@ -76,8 +108,11 @@ class JsonFormatSpec extends AnyFunSuite {
   test("apiPusher") {
     assert(JsonFormat(apiPusher) == expected(jsonPusher))
   }
-  test("apiRef") {
-    assert(JsonFormat(apiRef) == expected(jsonRef))
+  test("apiRefHead") {
+    assertEqualJson(JsonFormat(apiRefHeadsMaster)(gitHubContext), jsonRefHeadsMain)
+  }
+  test("apiRefTag") {
+    assertEqualJson(JsonFormat(apiRefTag)(gitHubContext), jsonRefTag)
   }
   test("apiReleaseAsset") {
     assert(JsonFormat(apiReleaseAsset) == expected(jsonReleaseAsset))

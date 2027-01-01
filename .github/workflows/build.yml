@@ -6,12 +6,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        java: [8, 11]
+        java: [17, 25]
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7.0.1
+    - uses: github/gh-actions-lock@verify/v0.5.1
     - name: Cache
-      uses: actions/cache@v2.1.4
+      uses: actions/cache@v6.1.0
       env:
         cache-name: cache-sbt-libs
       with:
@@ -21,16 +23,18 @@ jobs:
           ~/.cache/coursier/v1
         key: build-${{ env.cache-name }}-${{ hashFiles('build.sbt') }}
     - name: Set up JDK
-      uses: actions/setup-java@v2
+      uses: actions/setup-java@v6.3.0
       with:
         java-version: ${{ matrix.java }}
-        distribution: adopt
+        distribution: temurin
     - name: Run tests
-      run: sbt scalafmtSbtCheck scalafmtCheck test:scalafmtCheck test
+      run: ./sbt scalafmtSbtCheck scalafmtCheckAll test doc
+    - name: Scala 3
+      run: ./sbt '++ 3.x' update # TODO
     - name: Build executable
-      run: sbt executable
+      run: ./sbt executable
     - name: Upload artifacts
-      uses: actions/upload-artifact@v2
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: gitbucket-java${{ matrix.java }}-${{ github.sha }}
         path: ./target/executable/gitbucket.*

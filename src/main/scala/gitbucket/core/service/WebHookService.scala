@@ -20,8 +20,7 @@ import gitbucket.core.model.Profile._
 import gitbucket.core.model.Profile.profile.blockingApi._
 import org.apache.http.client.utils.URLEncodedUtils
 import gitbucket.core.util.JGitUtil.CommitInfo
-import gitbucket.core.util.Implicits._
-import gitbucket.core.util.{HttpClientUtil, RepositoryName, StringUtil}
+import gitbucket.core.util.{OutboundRequests, RepositoryName, StringUtil}
 import gitbucket.core.service.RepositoryService.RepositoryInfo
 import org.apache.http.NameValuePair
 import org.apache.http.client.entity.UrlEncodedFormEntity
@@ -31,22 +30,36 @@ import org.eclipse.jgit.lib.ObjectId
 import org.slf4j.LoggerFactory
 
 import scala.concurrent._
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try, Using}
 import org.apache.http.HttpRequest
 import org.apache.http.HttpResponse
 import gitbucket.core.model.WebHookContentType
 import gitbucket.core.service.SystemSettingsService.SystemSettings
+import gitbucket.core.view.helpers.getApiMilestone
 import org.apache.http.client.entity.EntityBuilder
-import org.apache.http.entity.ContentType
+import org.apache.http.entity.{ByteArrayEntity, ContentType}
 
 trait WebHookService {
   import WebHookService._
 
   private val logger = LoggerFactory.getLogger(classOf[WebHookService])
 
+  /** Log a warning if a webhook subscribes to events that GitBucket never sends. */
+  private def warnUnsentEvents(target: String, url: String, events: Set[WebHook.Event]): Unit = {
+    val unsent = events.filterNot(WebHook.Event.sent.contains)
+    if (unsent.nonEmpty) {
+      // Only the host: webhook URLs often contain tokens
+      val host = Try(new java.net.URI(url).getHost).toOption.flatMap(Option(_)).getOrElse("an invalid URL")
+      logger.warn(
+        s"Webhook of $target to $host subscribes to events that GitBucket doesn't send: " +
+          unsent.map(_.name).toSeq.sorted.mkString(", ")
+      )
+    }
+  }
+
   /** get All WebHook informations of repository */
-  def getWebHooks(owner: String, repository: String)(
-    implicit s: Session
+  def getWebHooks(owner: String, repository: String)(implicit
+    s: Session
   ): List[(RepositoryWebHook, Set[WebHook.Event])] =
     RepositoryWebHooks
       .filter(_.byRepository(owner, repository))
@@ -63,8 +76,8 @@ trait WebHookService {
       .sortBy(_._1.url)
 
   /** get All WebHook informations of repository event */
-  def getWebHooksByEvent(owner: String, repository: String, event: WebHook.Event)(
-    implicit s: Session
+  def getWebHooksByEvent(owner: String, repository: String, event: WebHook.Event)(implicit
+    s: Session
   ): List[RepositoryWebHook] =
     RepositoryWebHooks
       .filter(_.byRepository(owner, repository))
@@ -78,8 +91,8 @@ trait WebHookService {
       .distinct
 
   /** get All WebHook information from repository to url */
-  def getWebHook(owner: String, repository: String, url: String)(
-    implicit s: Session
+  def getWebHook(owner: String, repository: String, url: String)(implicit
+    s: Session
   ): Option[(RepositoryWebHook, Set[WebHook.Event])] =
     RepositoryWebHooks
       .filter(_.byRepositoryUrl(owner, repository, url))
@@ -95,11 +108,11 @@ trait WebHookService {
       .headOption
 
   /** get All WebHook informations of repository */
-  def getWebHookById(id: Int)(
-    implicit s: Session
+  def getWebHookById(owner: String, repository: String, id: Int)(implicit
+    s: Session
   ): Option[(RepositoryWebHook, Set[WebHook.Event])] =
     RepositoryWebHooks
-      .filter(_.byId(id))
+      .filter(_.byRepositoryId(owner, repository, id))
       .join(RepositoryWebHookEvents)
       .on { (w, t) =>
         t.byRepositoryWebHook(w)
@@ -127,9 +140,10 @@ trait WebHookService {
       ctype = ctype,
       token = token
     )
-    events.map { event: WebHook.Event =>
+    events.map { (event: WebHook.Event) =>
       RepositoryWebHookEvents insert RepositoryWebHookEvent(owner, repository, url, event)
     }
+    warnUnsentEvents(s"repository $owner/$repository", url, events)
   }
 
   def updateWebHook(
@@ -145,9 +159,10 @@ trait WebHookService {
       .map(w => (w.ctype, w.token))
       .update((ctype, token))
     RepositoryWebHookEvents.filter(_.byRepositoryWebHook(owner, repository, url)).delete
-    events.map { event: WebHook.Event =>
+    events.map { (event: WebHook.Event) =>
       RepositoryWebHookEvents insert RepositoryWebHookEvent(owner, repository, url, event)
     }
+    warnUnsentEvents(s"repository $owner/$repository", url, events)
   }
 
   def updateWebHookByApi(
@@ -158,14 +173,20 @@ trait WebHookService {
     events: Set[WebHook.Event],
     ctype: WebHookContentType,
     token: Option[String]
-  )(implicit s: Session): Unit = {
-    RepositoryWebHooks
-      .filter(_.byId(id))
+  )(implicit s: Session): Boolean = {
+    val updated = RepositoryWebHooks
+      .filter(_.byRepositoryId(owner, repository, id))
       .map(w => (w.url, w.ctype, w.token))
       .update((url, ctype, token))
-    RepositoryWebHookEvents.filter(_.byRepositoryWebHook(owner, repository, url)).delete
-    events.map { event: WebHook.Event =>
-      RepositoryWebHookEvents insert RepositoryWebHookEvent(owner, repository, url, event)
+    if (updated > 0) {
+      RepositoryWebHookEvents.filter(_.byRepositoryWebHook(owner, repository, url)).delete
+      events.foreach { event =>
+        RepositoryWebHookEvents insert RepositoryWebHookEvent(owner, repository, url, event)
+      }
+      warnUnsentEvents(s"repository $owner/$repository", url, events)
+      true
+    } else {
+      false
     }
   }
 
@@ -174,8 +195,8 @@ trait WebHookService {
     RepositoryWebHooks.filter(_.byRepositoryUrl(owner, repository, url)).delete
 
   // Records in WEB_HOOK_EVENT will be deleted automatically by cascaded constraint
-  def deleteWebHookById(id: Int)(implicit s: Session): Unit =
-    RepositoryWebHooks.filter(_.byId(id)).delete
+  def deleteWebHookById(owner: String, repository: String, id: Int)(implicit s: Session): Boolean =
+    RepositoryWebHooks.filter(_.byRepositoryId(owner, repository, id)).delete > 0
 
   /** get All AccountWebHook informations of user */
   def getAccountWebHooks(owner: String)(implicit s: Session): List[(AccountWebHook, Set[WebHook.Event])] =
@@ -229,9 +250,10 @@ trait WebHookService {
     token: Option[String]
   )(implicit s: Session): Unit = {
     AccountWebHooks insert AccountWebHook(owner, url, ctype, token)
-    events.map { event: WebHook.Event =>
+    events.map { (event: WebHook.Event) =>
       AccountWebHookEvents insert AccountWebHookEvent(owner, url, event)
     }
+    warnUnsentEvents(s"account $owner", url, events)
   }
 
   def updateAccountWebHook(
@@ -243,9 +265,10 @@ trait WebHookService {
   )(implicit s: Session): Unit = {
     AccountWebHooks.filter(_.byPrimaryKey(owner, url)).map(w => (w.ctype, w.token)).update((ctype, token))
     AccountWebHookEvents.filter(_.byAccountWebHook(owner, url)).delete
-    events.map { event: WebHook.Event =>
+    events.map { (event: WebHook.Event) =>
       AccountWebHookEvents insert AccountWebHookEvent(owner, url, event)
     }
+    warnUnsentEvents(s"account $owner", url, events)
   }
 
   def deleteAccountWebHook(owner: String, url: String)(implicit s: Session): Unit =
@@ -264,19 +287,22 @@ trait WebHookService {
     }
   }
 
-  private def validateTargetAddress(settings: SystemSettings, url: String): Boolean = {
-    val host = new java.net.URL(url).getHost
+  private def describe(webHook: WebHook): String = webHook match {
+    case h: RepositoryWebHook => s"webhook of repository ${h.userName}/${h.repositoryName}"
+    case h: AccountWebHook    => s"webhook of account ${h.userName}"
+    case _                    => "webhook"
+  }
 
-    !settings.webHook.blockPrivateAddress ||
-    !HttpClientUtil.isPrivateAddress(host) ||
-    settings.webHook.whitelist.exists(range => HttpClientUtil.inIpRange(range, host))
+  private def validateTargetAddress(settings: SystemSettings, webHook: WebHook): Boolean = {
+    val host = new java.net.URI(webHook.url).toURL.getHost
+    OutboundRequests.isAllowed(settings.webHook, host, describe(webHook))
   }
 
   def callWebHook(event: WebHook.Event, webHooks: List[WebHook], payload: WebHookPayload, settings: SystemSettings)(
     implicit c: JsonFormat.Context
   ): List[(WebHook, String, Future[HttpRequest], Future[HttpResponse])] = {
     import org.apache.http.impl.client.HttpClientBuilder
-    import ExecutionContext.Implicits.global // TODO Shouldn't use the default execution context
+    implicit val ec: ExecutionContext = deliveryExecutionContext
     import org.apache.http.protocol.HttpContext
     import org.apache.http.client.methods.HttpPost
 
@@ -292,59 +318,84 @@ trait WebHookService {
             }
           }
           try {
-            if (!validateTargetAddress(settings, webHook.url)) {
-              throw new IllegalArgumentException(s"Illegal address: ${webHook.url}")
+            if (!validateTargetAddress(settings, webHook)) {
+              throw new OutboundRequests.BlockedAddressException(s"Illegal address: ${webHook.url}")
             }
-            val httpClient = HttpClientBuilder.create.useSystemProperties.addInterceptorLast(itcp).build
-            logger.debug(s"start web hook invocation for ${webHook.url}")
-            val httpPost = new HttpPost(webHook.url)
-            logger.debug(s"Content-Type: ${webHook.ctype.ctype}")
-            httpPost.addHeader("Content-Type", webHook.ctype.ctype)
-            httpPost.addHeader("X-Github-Event", event.name)
-            httpPost.addHeader("X-Github-Delivery", java.util.UUID.randomUUID().toString)
-
-            webHook.ctype match {
-              case WebHookContentType.FORM => {
-                val params: java.util.List[NameValuePair] = new java.util.ArrayList()
-                params.add(new BasicNameValuePair("payload", json))
-                def postContent = new UrlEncodedFormEntity(params, "UTF-8")
-                httpPost.setEntity(postContent)
-                if (webHook.token.exists(_.trim.nonEmpty)) {
-                  // TODO find a better way and see how to extract content from postContent
-                  val contentAsBytes = URLEncodedUtils.format(params, "UTF-8").getBytes("UTF-8")
-                  httpPost.addHeader(
-                    "X-Hub-Signature",
-                    XHub.generateHeaderXHubToken(
-                      XHubConverter.HEXA_LOWERCASE,
-                      XHubDigest.SHA1,
-                      webHook.token.get,
-                      contentAsBytes
+            val timeout = settings.webHook.timeout * 1000
+            val requestConfig = org.apache.http.client.config.RequestConfig.custom
+              .setConnectTimeout(timeout)
+              .setConnectionRequestTimeout(timeout)
+              .setSocketTimeout(timeout)
+              .build
+            // Closed on every path, also when the request fails or times out
+            Using.resource(
+              HttpClientBuilder.create.useSystemProperties
+                .setConnectionManager(OutboundRequests.connectionManager(settings.webHook, describe(webHook)))
+                .setDefaultRequestConfig(requestConfig)
+                // A redirect is the delivery's response, as usual for webhooks; following it would drop the POST body
+                .disableRedirectHandling()
+                .addInterceptorLast(itcp)
+                .build
+            ) { httpClient =>
+              logger.debug(s"start web hook invocation for ${webHook.url}")
+              val httpPost = new HttpPost(webHook.url)
+              logger.debug(s"Content-Type: ${webHook.ctype.ctype}")
+              httpPost.addHeader("Content-Type", webHook.ctype.ctype)
+              httpPost.addHeader("X-Github-Event", event.name)
+              httpPost.addHeader("X-Github-Delivery", java.util.UUID.randomUUID().toString)
+              def addXHubSignature(content: Array[Byte]): Unit = {
+                webHook.token
+                  .filter(_.trim.nonEmpty)
+                  .foreach { token =>
+                    // https://developer.github.com/webhooks/securing/#validating-payloads-from-github
+                    // SHA1 is required for backward compatibility, but SHA256 is recommended.
+                    httpPost.addHeader(
+                      "X-Hub-Signature",
+                      XHub.generateHeaderXHubToken(
+                        XHubConverter.HEXA_LOWERCASE,
+                        XHubDigest.SHA1,
+                        token,
+                        content
+                      )
                     )
+                    httpPost.addHeader(
+                      "X-Hub-Signature-256",
+                      XHub.generateHeaderXHubToken(
+                        XHubConverter.HEXA_LOWERCASE,
+                        XHubDigest.SHA256,
+                        token,
+                        content
+                      )
+                    )
+                  }
+              }
+              webHook.ctype match {
+                case WebHookContentType.FORM => {
+                  val params: java.util.List[NameValuePair] = new java.util.ArrayList()
+                  params.add(new BasicNameValuePair("payload", json))
+                  def postContent = new UrlEncodedFormEntity(params, "UTF-8")
+                  httpPost.setEntity(postContent)
+                  addXHubSignature(URLEncodedUtils.format(params, "UTF-8").getBytes("UTF-8"))
+                }
+                case WebHookContentType.JSON => {
+                  httpPost.setEntity(
+                    EntityBuilder.create().setContentType(ContentType.APPLICATION_JSON).setText(json).build()
                   )
+                  addXHubSignature(json.getBytes("UTF-8"))
                 }
               }
-              case WebHookContentType.JSON => {
-                httpPost.setEntity(
-                  EntityBuilder.create().setContentType(ContentType.APPLICATION_JSON).setText(json).build()
-                )
-                if (webHook.token.exists(_.trim.nonEmpty)) {
-                  httpPost.addHeader(
-                    "X-Hub-Signature",
-                    XHub.generateHeaderXHubToken(
-                      XHubConverter.HEXA_LOWERCASE,
-                      XHubDigest.SHA1,
-                      webHook.token.orNull,
-                      json.getBytes("UTF-8")
-                    )
-                  )
-                }
-              }
-            }
 
-            val res = httpClient.execute(httpPost)
-            httpPost.releaseConnection()
-            logger.debug(s"end web hook invocation for ${webHook}")
-            res
+              val res = httpClient.execute(httpPost)
+              // Read the response body before the connection is released, but only its beginning because the hook
+              // target may send a large body.
+              Option(res.getEntity).foreach { entity =>
+                val body = new ByteArrayEntity(entity.getContent.readNBytes(MaxResponseBodySize))
+                body.setContentType(entity.getContentType)
+                res.setEntity(body)
+              }
+              logger.debug(s"end web hook invocation for ${webHook}")
+              res
+            }
           } catch {
             case e: Throwable => {
               if (!reqPromise.isCompleted) {
@@ -356,6 +407,9 @@ trait WebHookService {
         }
         f.onComplete {
           case Success(_) => logger.debug(s"Success: web hook request to ${webHook.url}")
+          case Failure(_: OutboundRequests.BlockedAddressException) => // logged by OutboundRequests
+          case Failure(_: java.io.InterruptedIOException)           =>
+            logger.error(s"Timed out after ${settings.webHook.timeout} s: web hook request to ${webHook.url}")
           case Failure(t) => logger.error(s"Failed: web hook request to ${webHook.url}", t)
         }
         (webHook, json, reqPromise.future, f)
@@ -367,7 +421,7 @@ trait WebHookService {
 }
 
 trait WebHookPullRequestService extends WebHookService {
-  self: AccountService with RepositoryService with PullRequestService with IssuesService =>
+  self: AccountService & RepositoryService & PullRequestService & IssuesService =>
 
   import WebHookService._
   // https://developer.github.com/v3/activity/events/types/#issuesevent
@@ -379,8 +433,12 @@ trait WebHookPullRequestService extends WebHookService {
     settings: SystemSettings
   )(implicit s: Session, context: JsonFormat.Context): Unit = {
     callWebHookOf(repository.owner, repository.name, WebHook.Issues, settings) {
+      val assigneeUsers = getIssueAssignees(repository.owner, repository.name, issue.issueId)
       val users =
-        getAccountsByUserNames(Set(repository.owner, issue.openedUserName) ++ issue.assignedUserName, Set(sender))
+        getAccountsByUserNames(
+          Set(repository.owner, issue.openedUserName) ++ assigneeUsers.map(_.assigneeUserName),
+          Set(sender)
+        )
       for {
         repoOwner <- users.get(repository.owner)
         issueUser <- users.get(issue.openedUserName)
@@ -393,9 +451,10 @@ trait WebHookPullRequestService extends WebHookService {
             issue,
             RepositoryName(repository),
             ApiUser(issueUser),
-            issue.assignedUserName.flatMap(users.get(_)).map(ApiUser(_)),
+            assigneeUsers.flatMap(x => users.get(x.assigneeUserName)).map(ApiUser(_)),
             getIssueLabels(repository.owner, repository.name, issue.issueId)
-              .map(ApiLabel(_, RepositoryName(repository)))
+              .map(ApiLabel(_, RepositoryName(repository))),
+            getApiMilestone(repository, issue.milestoneId getOrElse (0))
           ),
           sender = ApiUser(sender)
         )
@@ -414,16 +473,15 @@ trait WebHookPullRequestService extends WebHookService {
     callWebHookOf(repository.owner, repository.name, WebHook.PullRequest, settings) {
       for {
         (issue, pullRequest) <- getPullRequest(repository.owner, repository.name, issueId)
+        assignees = getIssueAssignees(repository.owner, repository.name, issueId)
         users = getAccountsByUserNames(
-          Set(repository.owner, pullRequest.requestUserName, issue.openedUserName),
+          Set(repository.owner, pullRequest.requestUserName, issue.openedUserName) ++ assignees.map(_.assigneeUserName),
           Set(sender)
         )
         baseOwner <- users.get(repository.owner)
         headOwner <- users.get(pullRequest.requestUserName)
         issueUser <- users.get(issue.openedUserName)
-        assignee = issue.assignedUserName.flatMap { userName =>
-          getAccountByUserName(userName, false)
-        }
+        assigneeUsers = assignees.flatMap(x => users.get(x.assigneeUserName))
         headRepo <- getRepository(pullRequest.requestUserName, pullRequest.requestRepositoryName)
         labels = getIssueLabels(repository.owner, repository.name, issue.issueId)
           .map(ApiLabel(_, RepositoryName(repository)))
@@ -432,7 +490,7 @@ trait WebHookPullRequestService extends WebHookService {
           action = action,
           issue = issue,
           issueUser = issueUser,
-          assignee = assignee,
+          assignees = assigneeUsers,
           pullRequest = pullRequest,
           headRepository = headRepo,
           headOwner = headOwner,
@@ -447,8 +505,8 @@ trait WebHookPullRequestService extends WebHookService {
   }
 
   /** @return Map[(issue, issueUser, pullRequest, baseOwner, headOwner), webHooks] */
-  def getPullRequestsByRequestForWebhook(userName: String, repositoryName: String, branch: String)(
-    implicit s: Session
+  def getPullRequestsByRequestForWebhook(userName: String, repositoryName: String, branch: String)(implicit
+    s: Session
   ): Map[(Issue, Account, PullRequest, Account, Account), List[RepositoryWebHook]] =
     (for {
       is <- Issues if is.closed === false.bind
@@ -480,8 +538,8 @@ trait WebHookPullRequestService extends WebHookService {
         requestRepository.name,
         requestBranch
       )
-      assignee = issue.assignedUserName.flatMap { userName =>
-        getAccountByUserName(userName, false)
+      assignees = getIssueAssignees(requestRepository.owner, requestRepository.name, issue.issueId).flatMap { x =>
+        getAccountByUserName(x.assigneeUserName, false)
       }
       baseRepo <- getRepository(pullRequest.userName, pullRequest.repositoryName)
       labels = getIssueLabels(pullRequest.userName, pullRequest.repositoryName, issue.issueId)
@@ -491,7 +549,7 @@ trait WebHookPullRequestService extends WebHookService {
         action = action,
         issue = issue,
         issueUser = issueUser,
-        assignee = assignee,
+        assignees = assignees,
         pullRequest = pullRequest,
         headRepository = requestRepository,
         headOwner = headOwner,
@@ -509,7 +567,7 @@ trait WebHookPullRequestService extends WebHookService {
 }
 
 trait WebHookPullRequestReviewCommentService extends WebHookService {
-  self: AccountService with RepositoryService with PullRequestService with IssuesService with CommitsService =>
+  self: AccountService & RepositoryService & PullRequestService & IssuesService & CommitsService =>
   def callPullRequestReviewCommentWebHook(
     action: String,
     comment: CommitComment,
@@ -521,15 +579,17 @@ trait WebHookPullRequestReviewCommentService extends WebHookService {
   )(implicit s: Session, c: JsonFormat.Context): Unit = {
     import WebHookService._
     callWebHookOf(repository.owner, repository.name, WebHook.PullRequestReviewComment, settings) {
+      val assignees = getIssueAssignees(repository.owner, pullRequest.requestUserName, issue.issueId)
       val users =
-        getAccountsByUserNames(Set(repository.owner, pullRequest.requestUserName, issue.openedUserName), Set(sender))
+        getAccountsByUserNames(
+          Set(repository.owner, pullRequest.requestUserName, issue.openedUserName) ++ assignees.map(_.assigneeUserName),
+          Set(sender)
+        )
       for {
         baseOwner <- users.get(repository.owner)
         headOwner <- users.get(pullRequest.requestUserName)
         issueUser <- users.get(issue.openedUserName)
-        assignee = issue.assignedUserName.flatMap { userName =>
-          getAccountByUserName(userName, false)
-        }
+        assigneeUsers = assignees.flatMap(x => users.get(x.assigneeUserName))
         headRepo <- getRepository(pullRequest.requestUserName, pullRequest.requestRepositoryName)
         labels = getIssueLabels(pullRequest.userName, pullRequest.repositoryName, issue.issueId)
           .map(ApiLabel(_, RepositoryName(pullRequest.userName, pullRequest.repositoryName)))
@@ -539,7 +599,7 @@ trait WebHookPullRequestReviewCommentService extends WebHookService {
           comment = comment,
           issue = issue,
           issueUser = issueUser,
-          assignee = assignee,
+          assignees = assigneeUsers,
           pullRequest = pullRequest,
           headRepository = headRepo,
           headOwner = headOwner,
@@ -555,7 +615,7 @@ trait WebHookPullRequestReviewCommentService extends WebHookService {
 }
 
 trait WebHookIssueCommentService extends WebHookPullRequestService {
-  self: AccountService with RepositoryService with PullRequestService with IssuesService =>
+  self: AccountService & RepositoryService & PullRequestService & IssuesService =>
 
   import WebHookService._
   def callIssueCommentWebHook(
@@ -568,15 +628,19 @@ trait WebHookIssueCommentService extends WebHookPullRequestService {
     callWebHookOf(repository.owner, repository.name, WebHook.IssueComment, settings) {
       for {
         issueComment <- getComment(repository.owner, repository.name, issueCommentId.toString())
+        assignees = getIssueAssignees(repository.owner, repository.name, issue.issueId)
         users = getAccountsByUserNames(
-          Set(issue.openedUserName, repository.owner, issueComment.commentedUserName) ++ issue.assignedUserName,
+          Set(issue.openedUserName, repository.owner, issueComment.commentedUserName) ++ assignees.map(
+            _.assigneeUserName
+          ),
           Set(sender)
         )
         issueUser <- users.get(issue.openedUserName)
         repoOwner <- users.get(repository.owner)
         commenter <- users.get(issueComment.commentedUserName)
-        assignedUser = issue.assignedUserName.flatMap(users.get(_))
+        assigneeUsers = assignees.flatMap(x => users.get(x.assigneeUserName))
         labels = getIssueLabels(repository.owner, repository.name, issue.issueId)
+        milestone = getApiMilestone(repository, issue.milestoneId getOrElse (0))
       } yield {
         WebHookIssueCommentPayload(
           issue = issue,
@@ -585,9 +649,10 @@ trait WebHookIssueCommentService extends WebHookPullRequestService {
           commentUser = commenter,
           repository = repository,
           repositoryUser = repoOwner,
-          assignedUser = assignedUser,
+          assignees = assigneeUsers,
           sender = sender,
-          labels = labels
+          labels = labels,
+          milestone = milestone
         )
       }
     }
@@ -596,6 +661,19 @@ trait WebHookIssueCommentService extends WebHookPullRequestService {
 
 object WebHookService {
   trait WebHookPayload
+
+  /** The maximum size of a web hook response body that is kept to be shown on the test hook pages */
+  val MaxResponseBodySize: Int = 64 * 1024
+
+  /** Deliveries run on their own threads, so slow receivers can't hold up repository creation and forks. */
+  lazy val deliveryExecutionContext: ExecutionContext =
+    ExecutionContext.fromExecutor(java.util.concurrent.Executors.newFixedThreadPool(4, deliveryThread(_)))
+
+  private def deliveryThread(runnable: Runnable): Thread = {
+    val thread = new Thread(runnable, "webhook-delivery")
+    thread.setDaemon(true)
+    thread
+  }
 
   // https://developer.github.com/v3/activity/events/types/#createevent
   case class WebHookCreatePayload(
@@ -641,8 +719,8 @@ object WebHookService {
   ) extends FieldSerializable
       with WebHookPayload {
     val compare = commits.size match {
-      case 0                            => ApiPath(s"/${repository.full_name}") // maybe test hook on un-initialized repository
-      case 1                            => ApiPath(s"/${repository.full_name}/commit/${after}")
+      case 0 => ApiPath(s"/${repository.full_name}") // maybe test hook on un-initialized repository
+      case 1 => ApiPath(s"/${repository.full_name}/commit/${after}")
       case _ if before.forall(_ == '0') => ApiPath(s"/${repository.full_name}/compare/${commits.head.id}^...${after}")
       case _                            => ApiPath(s"/${repository.full_name}/compare/${before}...${after}")
     }
@@ -707,7 +785,7 @@ object WebHookService {
       action: String,
       issue: Issue,
       issueUser: Account,
-      assignee: Option[Account],
+      assignees: List[Account],
       pullRequest: PullRequest,
       headRepository: RepositoryInfo,
       headOwner: Account,
@@ -728,7 +806,7 @@ object WebHookService {
         baseRepo = baseRepoPayload,
         user = ApiUser(issueUser),
         labels = labels,
-        assignee = assignee.map(ApiUser.apply),
+        assignees = assignees.map(ApiUser.apply),
         mergedComment = mergedComment
       )
 
@@ -759,9 +837,10 @@ object WebHookService {
       commentUser: Account,
       repository: RepositoryInfo,
       repositoryUser: Account,
-      assignedUser: Option[Account],
+      assignees: List[Account],
       sender: Account,
-      labels: List[Label]
+      labels: List[Label],
+      milestone: Option[ApiMilestone]
     ): WebHookIssueCommentPayload =
       WebHookIssueCommentPayload(
         action = "created",
@@ -770,8 +849,9 @@ object WebHookService {
           issue,
           RepositoryName(repository),
           ApiUser(issueUser),
-          assignedUser.map(ApiUser(_)),
-          labels.map(ApiLabel(_, RepositoryName(repository)))
+          assignees.map(ApiUser(_)),
+          labels.map(ApiLabel(_, RepositoryName(repository))),
+          milestone
         ),
         comment =
           ApiComment(comment, RepositoryName(repository), issue.issueId, ApiUser(commentUser), issue.isPullRequest),
@@ -794,7 +874,7 @@ object WebHookService {
       comment: CommitComment,
       issue: Issue,
       issueUser: Account,
-      assignee: Option[Account],
+      assignees: List[Account],
       pullRequest: PullRequest,
       headRepository: RepositoryInfo,
       headOwner: Account,
@@ -823,7 +903,7 @@ object WebHookService {
           baseRepo = baseRepoPayload,
           user = ApiUser(issueUser),
           labels = labels,
-          assignee = assignee.map(ApiUser.apply),
+          assignees = assignees.map(ApiUser.apply),
           mergedComment = mergedComment
         ),
         repository = baseRepoPayload,
@@ -865,15 +945,14 @@ object WebHookService {
       sender: Account
     ): WebHookGollumPayload = {
       WebHookGollumPayload(
-        pages = pages.map {
-          case (action, pageName, sha) =>
-            WebHookGollumPagePayload(
-              action = action,
-              page_name = pageName,
-              title = pageName,
-              sha = sha,
-              html_url = ApiPath(s"/${RepositoryName(repository).fullName}/wiki/${StringUtil.urlDecode(pageName)}")
-            )
+        pages = pages.map { case (action, pageName, sha) =>
+          WebHookGollumPagePayload(
+            action = action,
+            page_name = pageName,
+            title = pageName,
+            sha = sha,
+            html_url = ApiPath(s"/${RepositoryName(repository).fullName}/wiki/${StringUtil.urlEncode(pageName)}")
+          )
         },
         repository = ApiRepository(repository, repositoryUser),
         sender = ApiUser(sender)

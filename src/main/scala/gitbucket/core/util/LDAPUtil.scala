@@ -1,12 +1,9 @@
 package gitbucket.core.util
 
 import gitbucket.core.model.Account
-import SyntaxSugars._
 import gitbucket.core.service.SystemSettingsService
 import gitbucket.core.service.SystemSettingsService.Ldap
-import com.novell.ldap._
-import java.security.{Provider, Security}
-import java.util.concurrent.atomic.AtomicReference
+import com.novell.ldap.*
 
 import org.slf4j.LoggerFactory
 
@@ -20,8 +17,7 @@ object LDAPUtil {
   private val LDAP_VERSION: Int = LDAPConnection.LDAP_V3
   private val LDAP_DUMMY_MAL = "@ldap-devnull"
 
-  private val logger = LoggerFactory.getLogger(getClass().getName())
-  private val provider = new AtomicReference[Provider](null)
+  private val logger = LoggerFactory.getLogger(getClass.getName)
 
   /**
    * Returns true if mail address ends with "@ldap-devnull"
@@ -40,6 +36,13 @@ object LDAPUtil {
   def createDummyMailAddress(userName: String): String = {
     userName + LDAP_DUMMY_MAL
   }
+
+  /**
+   * Whether an account can be created with this name from an LDAP login: not empty, no path separator, and no trailing
+   * dot ("." and ".." are path segments, and Windows drops a trailing dot from directory names).
+   */
+  def isUsableUserName(userName: String): Boolean =
+    userName.nonEmpty && !userName.endsWith(".") && !userName.exists(c => c == '/' || c == '\\')
 
   /**
    * Try authentication by LDAP using given configuration.
@@ -117,34 +120,20 @@ object LDAPUtil {
     }
   }
 
+  /**
+   * Escapes a value for an LDAP search filter (RFC 4515), so that "*" or "(" in a login are not filter syntax.
+   */
+  def escapeFilterValue(value: String): String =
+    value.flatMap {
+      case c @ ('\\' | '*' | '(' | ')' | '\u0000') => f"\\${c.toInt}%02x"
+      case c                                       => c.toString
+    }
+
   private def getUserNameFromMailAddress(userName: String): String = {
     (userName.indexOf('@') match {
       case i if i >= 0 => userName.substring(0, i)
-      case i           => userName
+      case _           => userName
     }).replaceAll("[^a-zA-Z0-9\\-_.]", "").replaceAll("^[_\\-]", "")
-  }
-
-  private def getSslProvider(): Provider = {
-    import scala.language.existentials
-
-    val cachedInstance = provider.get()
-    if (cachedInstance == null) {
-      val cls = try {
-        Class.forName("com.sun.net.ssl.internal.ssl.Provider")
-      } catch {
-        case e: ClassNotFoundException =>
-          Class.forName("com.ibm.jsse.IBMJSSEProvider")
-        case e: Throwable => throw e
-      }
-      val newInstance = cls
-        .getDeclaredConstructor()
-        .newInstance()
-        .asInstanceOf[Provider]
-      provider.compareAndSet(null, newInstance)
-      newInstance
-    } else {
-      cachedInstance
-    }
   }
 
   private def bind[A](
@@ -158,9 +147,6 @@ object LDAPUtil {
     error: String
   )(f: LDAPConnection => Either[String, A]): Either[String, A] = {
     if (tls || ssl) {
-      // Dynamically set Sun as the security provider
-      Security.addProvider(getSslProvider())
-
       if (keystore.compareTo("") != 0) {
         // Dynamically set the property that JSSE uses to identify
         // the keystore that holds trusted root certificates
@@ -191,7 +177,7 @@ object LDAPUtil {
       f(conn)
 
     } catch {
-      case e: Exception => {
+      case e: Exception =>
         // Provide more information if something goes wrong
         logger.info("" + e)
 
@@ -200,7 +186,6 @@ object LDAPUtil {
         }
         // Returns an error message
         Left(error)
-      }
     }
   }
 
@@ -222,7 +207,7 @@ object LDAPUtil {
           entries :+ (try {
             Option(results.next)
           } catch {
-            case ex: LDAPReferralException => None // NOTE(tanacasino): Referral follow is off. so ignores it.(for AD)
+            case _: LDAPReferralException => None // NOTE(tanacasino): Referral follow is off. so ignores it.(for AD)
           })
         )
       } else {
@@ -231,12 +216,12 @@ object LDAPUtil {
     }
 
     val filterCond = additionalFilterCondition.getOrElse("") match {
-      case "" => userNameAttribute + "=" + userName
-      case x  => "(&(" + x + ")(" + userNameAttribute + "=" + userName + "))"
+      case "" => userNameAttribute + "=" + escapeFilterValue(userName)
+      case x  => "(&(" + x + ")(" + userNameAttribute + "=" + escapeFilterValue(userName) + "))"
     }
 
-    getEntries(conn.search(baseDN, LDAPConnection.SCOPE_SUB, filterCond, null, false)).collectFirst {
-      case x => x.getDN
+    getEntries(conn.search(baseDN, LDAPConnection.SCOPE_SUB, filterCond, null, false)).collectFirst { case x =>
+      x.getDN
     }
   }
 
@@ -246,20 +231,18 @@ object LDAPUtil {
     userNameAttribute: String,
     userName: String,
     mailAttribute: String
-  ): Option[String] =
-    defining(
-      conn.search(
-        userDN,
-        LDAPConnection.SCOPE_BASE,
-        userNameAttribute + "=" + userName,
-        Array[String](mailAttribute),
-        false
-      )
-    ) { results =>
-      if (results.hasMore) {
-        Option(results.next.getAttribute(mailAttribute)).map(_.getStringValue)
-      } else None
-    }
+  ): Option[String] = {
+    val results = conn.search(
+      userDN,
+      LDAPConnection.SCOPE_BASE,
+      userNameAttribute + "=" + escapeFilterValue(userName),
+      Array[String](mailAttribute),
+      false
+    )
+    if (results.hasMore) {
+      Option(results.next.getAttribute(mailAttribute)).map(_.getStringValue)
+    } else None
+  }
 
   private def findFullName(
     conn: LDAPConnection,
@@ -267,20 +250,18 @@ object LDAPUtil {
     userNameAttribute: String,
     userName: String,
     nameAttribute: String
-  ): Option[String] =
-    defining(
-      conn.search(
-        userDN,
-        LDAPConnection.SCOPE_BASE,
-        userNameAttribute + "=" + userName,
-        Array[String](nameAttribute),
-        false
-      )
-    ) { results =>
-      if (results.hasMore) {
-        Option(results.next.getAttribute(nameAttribute)).map(_.getStringValue)
-      } else None
-    }
+  ): Option[String] = {
+    val results = conn.search(
+      userDN,
+      LDAPConnection.SCOPE_BASE,
+      userNameAttribute + "=" + escapeFilterValue(userName),
+      Array[String](nameAttribute),
+      false
+    )
+    if (results.hasMore) {
+      Option(results.next.getAttribute(nameAttribute)).map(_.getStringValue)
+    } else None
+  }
 
   case class LDAPUserInfo(userName: String, fullName: String, mailAddress: String)
 

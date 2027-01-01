@@ -7,7 +7,7 @@
   </appender>
 
   <appender name="FILE" class="ch.qos.logback.core.FileAppender">
-    <file>gitbucket.log</file>
+    <file>.tmp/gitbucket.log</file>
     <encoder>
       <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
     </encoder>
@@ -18,7 +18,8 @@
   </root>
 
   <!--
-  <logger name="service.WebHookService" level="DEBUG" />
+  <logger name="gitbucket.core.service.WebHookService" level="DEBUG" />
+  <logger name="gitbucket.core.util.OutboundRequests" level="INFO" />
   <logger name="servlet" level="DEBUG" />
   <logger name="scala.slick.jdbc.JdbcBackend.statement" level="DEBUG" />
   -->

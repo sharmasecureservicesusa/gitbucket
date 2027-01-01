@@ -23,9 +23,9 @@ class GitAuthenticationFilter extends Filter with RepositoryService with Account
 
   private val logger = LoggerFactory.getLogger(classOf[GitAuthenticationFilter])
 
-  def init(config: FilterConfig) = {}
+  override def init(config: FilterConfig) = {}
 
-  def destroy(): Unit = {}
+  override def destroy(): Unit = {}
 
   def doFilter(req: ServletRequest, res: ServletResponse, chain: FilterChain): Unit = {
     val request = req.asInstanceOf[HttpServletRequest]
@@ -43,10 +43,9 @@ class GitAuthenticationFilter extends Filter with RepositoryService with Account
     try {
       PluginRegistry()
         .getRepositoryRouting(request.gitRepositoryPath)
-        .map {
-          case GitRepositoryRouting(_, _, filter) =>
-            // served by plug-ins
-            pluginRepository(request, wrappedResponse, chain, settings, isUpdating, filter)
+        .map { case GitRepositoryRouting(_, _, filter) =>
+          // served by plug-ins
+          pluginRepository(request, wrappedResponse, chain, settings, isUpdating, filter)
 
         }
         .getOrElse {
@@ -96,52 +95,89 @@ class GitAuthenticationFilter extends Filter with RepositoryService with Account
     val action = request.paths match {
       case Array(_, repositoryOwner, repositoryName, _*) =>
         Database() withSession { implicit session =>
+          val isWikiRepository = repositoryName.endsWith(".wiki.git")
           getRepository(repositoryOwner, repositoryName.replaceFirst("(\\.wiki)?\\.git$", "")) match {
-            case Some(repository) => {
-              val execute = if (!isUpdating && !repository.repository.isPrivate && settings.allowAnonymousAccess) {
-                // Authentication is not required
-                true
-              } else {
-                // Authentication is required
-                val passed = for {
-                  authorizationHeader <- Option(request.getHeader("Authorization"))
-                  account <- authenticateByHeader(authorizationHeader, settings)
-                } yield
-                  if (isUpdating) {
-                    if (hasDeveloperRole(repository.owner, repository.name, Some(account))) {
-                      request.setAttribute(Keys.Request.UserName, account.userName)
-                      request.setAttribute(Keys.Request.RepositoryLockKey, s"${repository.owner}/${repository.name}")
-                      true
-                    } else false
-                  } else if (repository.repository.isPrivate) {
-                    if (hasGuestRole(repository.owner, repository.name, Some(account))) {
-                      request.setAttribute(Keys.Request.UserName, account.userName)
-                      true
-                    } else false
-                  } else true
-                passed.getOrElse(false)
+            case Some(repository) =>
+              // The LFS batch request only needs read access; uploads need write access (GitRepositoryServlet)
+              if (request.getRequestURI.endsWith("/info/lfs/objects/batch")) {
+                for {
+                  header <- Option(request.getHeader("Authorization"))
+                  account <- authenticateByHeader(header, settings)
+                  canUploadLfs =
+                    if (isWikiRepository) {
+                      isWikiEditable(repository, Some(account))
+                    } else {
+                      hasDeveloperRole(repository.owner, repository.name, Some(account))
+                    }
+                  if canUploadLfs
+                } request.setAttribute(Keys.Request.LfsUploadAllowed, true)
               }
+              val execute =
+                if (!isUpdating && !repository.repository.isPrivate && settings.basicBehavior.allowAnonymousAccess) {
+                  // Read access with allowAnonymousAccess setting
+                  if (isWikiRepository) {
+                    isWikiReadable(repository, None)
+                  } else true
+                } else {
+                  // Authentication is required
+                  val passed = for {
+                    authorizationHeader <- Option(request.getHeader("Authorization"))
+                    account <- authenticateByHeader(authorizationHeader, settings)
+                  } yield {
+                    if (isWikiRepository) {
+                      val allowed = if (isUpdating) {
+                        isWikiEditable(repository, Some(account))
+                      } else {
+                        isWikiReadable(repository, Some(account))
+                      }
+                      if (allowed) {
+                        request.setAttribute(Keys.Request.UserName, account.userName)
+                        if (isUpdating) {
+                          request.setAttribute(
+                            Keys.Request.RepositoryLockKey,
+                            s"${repository.owner}/${repository.name}"
+                          )
+                        }
+                      }
+                      allowed
+                    } else {
+                      if (isUpdating) {
+                        if (hasDeveloperRole(repository.owner, repository.name, Some(account))) {
+                          request.setAttribute(Keys.Request.UserName, account.userName)
+                          request.setAttribute(
+                            Keys.Request.RepositoryLockKey,
+                            s"${repository.owner}/${repository.name}"
+                          )
+                          true
+                        } else false
+                      } else if (repository.repository.isPrivate) {
+                        if (hasGuestRole(repository.owner, repository.name, Some(account))) {
+                          request.setAttribute(Keys.Request.UserName, account.userName)
+                          true
+                        } else false
+                      } else true
+                    }
+                  }
+                  passed.getOrElse(false)
+                }
 
               if (execute) { () =>
                 chain.doFilter(request, response)
               } else { () =>
                 AuthUtil.requireAuth(response)
               }
-            }
             case None =>
-              () =>
-                {
-                  logger.debug(s"Repository ${repositoryOwner}/${repositoryName} is not found.")
-                  response.sendError(HttpServletResponse.SC_NOT_FOUND)
-                }
+              () => {
+                logger.debug(s"Repository ${repositoryOwner}/${repositoryName} is not found.")
+                response.sendError(HttpServletResponse.SC_NOT_FOUND)
+              }
           }
         }
       case _ =>
-        () =>
-          {
-            logger.debug(s"Not enough path arguments: ${request.paths}")
-            response.sendError(HttpServletResponse.SC_NOT_FOUND)
-          }
+        () => {
+          logger.debug(s"Not enough path arguments: ${request.paths.mkString(", ")}")
+          response.sendError(HttpServletResponse.SC_NOT_FOUND)
+        }
     }
 
     action()
@@ -158,8 +194,8 @@ class GitAuthenticationFilter extends Filter with RepositoryService with Account
    * @param s database session
    * @return an account or none
    */
-  private def authenticateByHeader(authorizationHeader: String, settings: SystemSettings)(
-    implicit s: Session
+  private def authenticateByHeader(authorizationHeader: String, settings: SystemSettings)(implicit
+    s: Session
   ): Option[Account] = {
     val Array(username, password) = AuthUtil.decodeAuthHeader(authorizationHeader).split(":", 2)
     authenticate(settings, username, password).orElse {

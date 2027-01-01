@@ -28,7 +28,12 @@ object Keys {
     /**
      * Session key for the OpenID Connect authentication.
      */
-    val OidcContext = "oidcContext"
+    val OidcAuthContext = "oidcAuthContext"
+
+    /**
+     * Session key for the OpenID Connect token.
+     */
+    val OidcSessionContext = "oidcSessionContext"
 
     /**
      * Generate session key for the issue search condition.
@@ -70,6 +75,11 @@ object Keys {
      * Request key for the Slick Session.
      */
     val DBSession = "DB_SESSION"
+
+    /**
+     * Request key for the flag that the user of a Git LFS batch request may upload objects.
+     */
+    val LfsUploadAllowed = "LFS_UPLOAD_ALLOWED"
 
     /**
      * Request key for the Ajax request flag.
